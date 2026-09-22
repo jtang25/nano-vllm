@@ -3,6 +3,8 @@ import math
 import os
 import torch
 
+from model.device import to_device
+
 
 class BlockPool:
     def __init__(self, n_layers, n_blocks, block_size, n_kv_heads, d_head, *, device, dtype):
@@ -61,11 +63,14 @@ class PagedCache:
         self.closed = False
         self._table_key = None
         self._device_table = None
+        # Positions below this are backed by blocks this cache may write without copy-on-write.
+        # fork() shares blocks, so it resets the bound; every layer then re-checks via reserve().
+        self._writable_end = 0
 
     def device_table(self):
         key = tuple(self.block_table)
         if self._table_key != key:
-            self._device_table = torch.tensor(key, device=self.pool.k.device, dtype=torch.long)
+            self._device_table = to_device(key, self.pool.k.device)
             self._table_key = key
         return self._device_table
 
@@ -97,6 +102,7 @@ class PagedCache:
             self.pool.release(self, [self.block_table[i]])
             self.block_table[i] = new
         self.block_table.extend(allocated[len(cow):])
+        self._writable_end = end
 
     def fork(self, length=None):
         if self.closed:
@@ -107,6 +113,7 @@ class PagedCache:
         child = PagedCache(self.pool)
         child.block_table = self.block_table[:math.ceil(length / self.pool.block_size)]
         self.pool.retain(child, child.block_table)
+        self._writable_end = 0
         for layer in child.layers:
             layer.length = length
         return child
@@ -117,6 +124,8 @@ class PagedCache:
         keep = math.ceil(length / self.pool.block_size)
         self.pool.release(self, self.block_table[keep:])
         del self.block_table[keep:]
+        # A kept block below the old bound may still be shared from an earlier fork.
+        self._writable_end = min(self._writable_end, length)
         for layer in self.layers:
             layer.length = length
 
@@ -124,6 +133,7 @@ class PagedCache:
         if not self.closed:
             self.pool.release(self, self.block_table)
             self.block_table.clear()
+            self._writable_end = 0
             for layer in self.layers:
                 layer.length = 0
             self.closed = True
@@ -150,7 +160,9 @@ class PagedLayer:
         if k.dtype != pool.k.dtype or k.device != pool.k.device:
             raise ValueError("cache dtype/device mismatch")
         start, end = self.length, self.length + k.shape[2]
-        self.cache.reserve(end)
+        # The model reserves once per forward; skip the per-layer Python block-table scan.
+        if end > self.cache._writable_end:
+            self.cache.reserve(end)
         # Copy only new token slices, never concatenate the history.
         while start < end:
             logical, offset = divmod(start, pool.block_size)

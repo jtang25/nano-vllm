@@ -4,6 +4,7 @@ import time
 
 import torch
 
+from model.device import token_chunks
 from storage.paged_cache import PagedCache
 from runtime.proposers import Commit, DraftModelProposer
 from runtime.sampling import SamplingParams, draw, residual_distribution
@@ -25,25 +26,36 @@ class BatchSpecResult:
 
 
 def _accept_or_correct(logits, token, proposal_distribution, params, rng):
-    if params.temperature == 0:
-        target_token = int(logits.argmax().item())
-        return token == target_token, None if token == target_token else target_token
+    """Sampled acceptance test; greedy verification compares argmaxes in the caller."""
     target_distribution = params.probabilities(logits)
     if proposal_distribution is None:
         probability = target_distribution[token]
+    else:
+        probability = torch.minimum(torch.ones_like(target_distribution[token]),
+                                    target_distribution[token] / proposal_distribution[token])
+    if bool(torch.rand((), device=logits.device, generator=rng) < probability):
+        return True, None
+    if proposal_distribution is None:
+        # Point-mass proposal: the residual is the target with the rejected token removed.
         residual = target_distribution.clone()
         residual[token] = 0
         residual /= residual.sum()
     else:
-        probability = torch.minimum(torch.ones_like(target_distribution[token]),
-                                    target_distribution[token] / proposal_distribution[token])
-        residual = None
-    accepted = bool(torch.rand((), device=logits.device, generator=rng) < probability)
-    if accepted:
-        return True, None
-    if residual is None:
         residual = residual_distribution(target_distribution, proposal_distribution)
     return False, draw(residual, rng)
+
+
+def _sample(logits_rows, params, rngs):
+    if params.temperature == 0:
+        return torch.stack(logits_rows).argmax(-1).tolist()
+    return [draw(params.probabilities(logits), rng) for logits, rng in zip(logits_rows, rngs)]
+
+
+def _validate_prompts(prompts, vocab_size):
+    # Checked on the host so the model can skip a device-side range check on every forward.
+    for prompt in prompts:
+        if not prompt or any(type(t) is not int or not 0 <= t < vocab_size for t in prompt):
+            raise ValueError("prompts must contain valid integer token IDs")
 
 
 @torch.inference_mode()
@@ -53,6 +65,7 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
         raise ValueError("nonempty prompts and positive budgets required")
     if target.training:
         raise ValueError("target must be in eval mode")
+    _validate_prompts(prompts, target.vocab_size)
     params = params or SamplingParams()
     result = BatchSpecResult([list(p) for p in prompts], [[] for _ in prompts], [[] for _ in prompts])
     caches = []
@@ -62,11 +75,13 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
             raise ValueError("generation budget exceeds target context")
         caches.append(PagedCache(target_pool) if target_pool is not None else target.make_kv_caches(1, capacity))
     rngs = [torch.Generator(device=target.device).manual_seed(seed + i) for i in range(len(prompts))]
-    next_logits, pending = {}, {}
+    # pending[i] is the last emitted token, not yet in the target cache. It leads the next
+    # verification row, so row position j scores proposal j and the final position gives the bonus.
+    pending = {}
     active = list(range(len(prompts)))
 
     def target_call(indices, rows, last_only=False):
-        chunks = [torch.tensor([row], device=target.device) for row in rows]
+        chunks = token_chunks(rows, target.device)
         selected_caches = [caches[i] for i in indices]
         if hasattr(target, "forward_batch"):
             outputs = target.forward_batch(chunks, selected_caches, last_only=last_only)
@@ -84,39 +99,56 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
         return token == eos_token_id or len(result.generated[index]) == max_new_tokens
 
     try:
+        # prefill and cache; the first token comes straight from the prefill logits, so time to
+        # first token does not wait for draft prefill, proposals or a verification pass
         prefill = target_call(active, prompts, last_only=True)
-        proposer.prepare(prompts, max_new_tokens, params, rngs)
+        first = _sample([prefill[i][-1] for i in active], params, [rngs[i] for i in active])
+        continuing = []
+        for index, token in zip(active, first):
+            if not emit(index, token):
+                pending[index] = token
+                continuing.append(index)
+        active = continuing
+        if active:
+            # fill draft cache
+            proposer.prepare([list(t) for t in result.tokens], max_new_tokens - 1, params, rngs)
         if target.device.type == "cuda":
             torch.cuda.synchronize(target.device)
         result.prefill_done_at = time.perf_counter()
-        for index in active:
-            next_logits[index] = prefill[index][-1]
-            pending[index] = None
         while active:
+            # base stores each req's committed seq len
             base = {i: len(result.tokens[i]) for i in active}
-            budgets = {i: min(lookahead, max_new_tokens - len(result.generated[i])) for i in active}
+            # The verifier always emits one token itself (correction or bonus), so propose at
+            # most remaining - 1.
+            budgets = {i: min(lookahead, max_new_tokens - len(result.generated[i]) - 1) for i in active}
             proposals = proposer.propose(active, result.tokens, budgets, eos_token_id)
-            verify_indices = [i for i in active if pending[i] is not None or proposals[i].tokens]
-            verification = {}
-            if verify_indices:
-                rows = [(([pending[i]] if pending[i] is not None else []) + proposals[i].tokens)
-                        for i in verify_indices]
-                verification = target_call(verify_indices, rows)
+            rows = [[pending[i]] + proposals[i].tokens for i in active]
+            verification = target_call(active, rows)
+            greedy = None
+            if params.temperature == 0:
+                # One argmax and one host read for the whole round.
+                flat = torch.cat([verification[i] for i in active]).argmax(-1).tolist()
+                greedy, start = {}, 0
+                for index, row in zip(active, rows):
+                    greedy[index] = flat[start:start + len(row)]
+                    start += len(row)
 
             continuing, commits, accepted_round = [], [], {}
             for index in active:
                 proposal = proposals[index]
-                verified = verification.get(index)
-                if pending[index] is not None:
-                    next_logits[index], verified = verified[0], verified[1:]
+                verified = verification[index]
                 result.proposed += len(proposal.tokens)
                 accepted = 0
                 replacement = None
                 stopped = False
+                # accept prefix
                 for offset, token in enumerate(proposal.tokens):
-                    logits = next_logits[index] if offset == 0 else verified[offset - 1]
-                    accepted_token, correction = _accept_or_correct(
-                        logits, token, proposal.distributions[offset], params, rngs[index])
+                    if greedy is not None:
+                        accepted_token = token == greedy[index][offset]
+                        correction = greedy[index][offset]
+                    else:
+                        accepted_token, correction = _accept_or_correct(
+                            verified[offset], token, proposal.distributions[offset], params, rngs[index])
                     if not accepted_token:
                         replacement = correction
                         break
@@ -126,11 +158,13 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
                         break
                 result.accepted += accepted
                 accepted_round[str(index)] = accepted
+                # rollback caches: keep the pending token plus the accepted proposals
                 target.rollback(caches[index], base[index] + accepted)
                 if not stopped and replacement is None:
-                    bonus_logits = next_logits[index] if not proposal.tokens else verified[-1]
-                    replacement = (int(bonus_logits.argmax().item()) if params.temperature == 0
-                                   else draw(params.probabilities(bonus_logits), rngs[index]))
+                    # bonus token
+                    last = len(proposal.tokens)
+                    replacement = (greedy[index][last] if greedy is not None
+                                   else draw(params.probabilities(verified[last]), rngs[index]))
                     if proposal.tokens:
                         result.bonus_tokens += 1
                 if not stopped:
@@ -139,6 +173,7 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
                 if not stopped:
                     pending[index] = replacement
                     continuing.append(index)
+            # tell proposer
             proposer.commit(commits)
             result.rounds.append(accepted_round)
             active = continuing

@@ -5,6 +5,7 @@ import math
 import time
 import torch
 
+from model.device import token_chunks
 from storage.paged_cache import PagedCache
 from storage.prefix_cache import PrefixStore
 from runtime.sampling import SamplingParams, draw
@@ -109,7 +110,7 @@ class Engine:
             return []
         if self.credits + self.prefixes.pinned_blocks > self.pool.n_blocks:
             self.prefixes.clear()
-        selected, chunks, budget = [], [], self.max_batch_tokens
+        selected, rows, budget = [], [], self.max_batch_tokens
         # Round-robin rotation prevents a long prefill from starving other work.
         candidates = list(self.active)
         if self.decode_first:
@@ -124,10 +125,11 @@ class Engine:
                 if selected and remaining > budget:
                     continue
                 size = remaining
-            chunks.append(torch.tensor([request.tokens[start:start + size]], device=self.model.device))
+            rows.append(request.tokens[start:start + size])
             selected.append(request)
             budget = max(0, budget - size)
         try:
+            chunks = token_chunks(rows, self.model.device)
             logits = self.model.forward_batch(chunks, [r.cache for r in selected], last_only=True)
             self.forward_calls += 1
             emitted = []
@@ -144,7 +146,12 @@ class Engine:
                     emitted.append((request.id, token))
                     if token == request.eos_token_id or len(request.generated) == request.max_new_tokens:
                         self._finish(request, "finished")
-            self.active.rotate(-len(selected))
+            # Served requests go to the back. rotate(-len(selected)) miscounted once finished requests
+            # left the deque, and ignored the decode_first reordering.
+            for request in selected:
+                if request.status == "running":
+                    self.active.remove(request)
+                    self.active.append(request)
             return emitted
         except Exception:
             for request in selected:

@@ -46,16 +46,21 @@ class SpeculativeTests(unittest.TestCase):
     def test_sampled_distribution_including_second_token(self):
         target = ToyModel([.15, .55, .30])
         draft = ToyModel([.60, .10, .30])
-        counts = torch.zeros(2, 3)
+        # Token 0 is sampled from the target prefill; tokens 1 and 2 are the first and second draft
+        # proposals of one round (budget = min(lookahead, remaining - 1) = 2).
+        counts = torch.zeros(3, 3)
         for seed in range(1800):
-            result = speculative_generate(target, draft, [0], 2, lookahead=2, seed=seed)
-            for position, token in enumerate(result.generated):
+            result = speculative_generate(target, draft, [0], 4, lookahead=2, seed=seed)
+            self.assertGreater(result.proposed, 0)
+            for position, token in enumerate(result.generated[:3]):
                 counts[position, token] += 1
-        torch.testing.assert_close(counts / 1800, torch.tensor([[.15, .55, .30]]).expand(2, -1), atol=.04, rtol=0)
+        torch.testing.assert_close(counts / 1800, torch.tensor([[.15, .55, .30]]).expand(3, -1), atol=.04, rtol=0)
 
     @torch.inference_mode()
     def test_every_rejection_position_and_pending_alignment(self):
-        # Target always chooses 1. Draft disagrees at one chosen absolute position.
+        # Target always chooses 1. Draft disagrees at one chosen absolute position. The prompt fills
+        # positions 0-1 and the prefill emits the token at position 2, so draft logits at position
+        # 2 + j predict round-0 proposal j.
         for reject_at in range(4):
             target, draft = tiny(), tiny(n_layers=1)
             target_forward, draft_forward = target.forward_batch, draft.forward_batch
@@ -76,7 +81,7 @@ class SpeculativeTests(unittest.TestCase):
                 return forward
 
             with patch.object(target, "forward_batch", side_effect=scripted(target_forward)):
-                with patch.object(draft, "forward_batch", side_effect=scripted(draft_forward, 1 + reject_at)):
+                with patch.object(draft, "forward_batch", side_effect=scripted(draft_forward, 2 + reject_at)):
                     result = speculative_generate(target, draft, [3, 4], 10, 4, SamplingParams(0))
             self.assertEqual(result.generated, [1] * 10)
             self.assertEqual(result.accepted_per_round[0], reject_at)
@@ -94,6 +99,7 @@ class SpeculativeTests(unittest.TestCase):
         expected = params.probabilities(target.logits)
         counts = torch.zeros(4)
         for seed in range(1200):
-            result = speculative_generate(target, draft, [0], 1, params=params, seed=seed)
-            counts[result.generated[0]] += 1
+            # generated[1] is a draft proposal verified under top-k/top-p (generated[0] comes from prefill).
+            result = speculative_generate(target, draft, [0], 3, params=params, seed=seed)
+            counts[result.generated[1]] += 1
         torch.testing.assert_close(counts / 1200, expected, atol=.05, rtol=0)

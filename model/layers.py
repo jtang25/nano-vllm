@@ -1,8 +1,11 @@
+import itertools
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from model.attention import GQA
+from model.device import to_device
 from storage.cache import KVCache
 from model.config import ModelConfig
 from storage.paged_cache import PagedCache
@@ -70,12 +73,12 @@ class DecoderBlock(nn.Module):
         self.ffn_norm = RMSNorm(d_model, norm_eps)
         self.ffn = MoE(d_model, d_ff, n_experts, experts_per_token, mlp_bias) if n_experts else SwiGLU(d_model, d_ff, mlp_bias)
 
-    def forward(self, x, positions, cache=None):
-        x = x + self.attention(self.attention_norm(x), positions, cache)
+    def forward(self, x, positions, cache=None, rope=None):
+        x = x + self.attention(self.attention_norm(x), positions, cache, rope)
         return x + self.ffn(self.ffn_norm(x))
 
-    def forward_packed(self, x, positions, lengths, caches):
-        x = x + self.attention.forward_packed(self.attention_norm(x), positions, lengths, caches)
+    def forward_packed(self, x, positions, lengths, caches, ropes=None):
+        x = x + self.attention.forward_packed(self.attention_norm(x), positions, lengths, caches, ropes)
         return x + self.ffn(self.ffn_norm(x))
 
 
@@ -111,13 +114,22 @@ class DecoderLM(nn.Module):
         return [KVCache(batch_size, self.n_kv_heads, capacity, self.d_head, device=self.device, dtype=self.dtype)
                 for _ in self.layers]
 
-    def _validate_ids(self, ids):
+    def _validate_ids(self, ids, check_values=True):
         if ids.ndim != 2 or ids.shape[0] == 0 or ids.shape[1] == 0 or ids.dtype != torch.long:
             raise ValueError("input_ids must be nonempty [B,T] int64")
         if ids.device != self.device:
             raise ValueError("input device differs from model")
-        if bool(((ids < 0) | (ids >= self.vocab_size)).any()):
+        if check_values and bool(((ids < 0) | (ids >= self.vocab_size)).any()):
             raise ValueError("token ID outside vocabulary")
+
+    def _check_values_per_call(self, ids):
+        # The range check reads a device value back to the host. On CUDA that stalls the CPU
+        # every forward, so runtimes validate token IDs on the host before they reach the GPU.
+        return ids.device.type != "cuda"
+
+    def _rope(self, positions):
+        dtype = torch.float64 if self.dtype == torch.float64 else torch.float32
+        return self.layers[0].attention.rope(positions, dtype)
 
     def _prepare_cache(self, caches, batch, count):
         if self.training or torch.is_grad_enabled():
@@ -155,7 +167,7 @@ class DecoderLM(nn.Module):
 
     def forward(self, input_ids, positions=None, caches=None, last_only=False):
         """[B,T] -> [B,T,V]. Cached inputs contain only the new tokens."""
-        self._validate_ids(input_ids)
+        self._validate_ids(input_ids, self._check_values_per_call(input_ids))
         b, t = input_ids.shape
         if t > self.config.max_seq_len:
             raise ValueError("model context exceeded")
@@ -166,13 +178,14 @@ class DecoderLM(nn.Module):
         try:
             if positions is None:
                 positions = expected
-            if positions.shape != (t,) or positions.device != self.device or positions.dtype != torch.long:
+            elif positions.shape != (t,) or positions.device != self.device or positions.dtype != torch.long:
                 raise ValueError("positions must be int64 [T] on the model device")
-            if caches is not None and not torch.equal(positions, expected):
+            elif caches is not None and not torch.equal(positions, expected):
                 raise ValueError("positions must continue from cache length")
+            rope = self._rope(positions)
             x = self.token_embedding(input_ids)
             for layer, cache in zip(self.layers, layer_caches):
-                x = layer(x, positions, cache)
+                x = layer(x, positions, cache, rope)
             return self.lm_head(self.final_norm(x[:, -1:] if last_only else x))
         except Exception:
             if caches is not None:
@@ -186,18 +199,20 @@ class DecoderLM(nn.Module):
         prepared = []
         try:
             for ids, cache in zip(chunks, caches):
-                self._validate_ids(ids)
+                self._validate_ids(ids, self._check_values_per_call(ids))
                 if ids.shape[0] != 1:
                     raise ValueError("each packed chunk must be [1,T]")
                 layers, start = self._prepare_cache(cache, 1, ids.shape[1])
                 prepared.append((layers, start))
             lengths = [ids.shape[1] for ids in chunks]
             positions = [torch.arange(start, start + size, device=self.device) for (_, start), size in zip(prepared, lengths)]
+            cos, sin = self._rope(torch.cat(positions))
+            ropes = list(zip(cos.split(lengths, dim=2), sin.split(lengths, dim=2)))
             x = self.token_embedding(torch.cat(chunks, dim=1))
             for i, layer in enumerate(self.layers):
-                x = layer.forward_packed(x, positions, lengths, [layers[i] for layers, _ in prepared])
+                x = layer.forward_packed(x, positions, lengths, [layers[i] for layers, _ in prepared], ropes)
             if last_only:
-                indices = torch.tensor(lengths, device=x.device).cumsum(0) - 1
+                indices = to_device(list(itertools.accumulate(lengths)), x.device) - 1
                 logits = self.lm_head(self.final_norm(x[:, indices]))
                 return list(logits.split(1, dim=1))
             logits = self.lm_head(self.final_norm(x))

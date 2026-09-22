@@ -150,6 +150,15 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(engine.requests[second].status, "finished")
         self.assertEqual(len(pool.free), 4)
 
+    def test_engine_round_robin_survives_finished_requests(self):
+        # One token per step: the queue must stay in submission order when a request finishes.
+        engine = Engine(self.model, pool_for(self.model), max_batch_tokens=1)
+        ids = [engine.submit([1], 1, SamplingParams(0)), engine.submit([2], 2, SamplingParams(0)),
+               engine.submit([3], 2, SamplingParams(0))]
+        order = [request_id for _ in range(5) for request_id, _ in engine.step()]
+        self.assertEqual(order, [ids[0], ids[1], ids[2], ids[1], ids[2]])
+        engine.close()
+
     def test_engine_failure_after_another_request_finishes(self):
         pool = pool_for(self.model)
         engine = Engine(self.model, pool)
