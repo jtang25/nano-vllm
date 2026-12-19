@@ -22,11 +22,13 @@ class BlockPool:
             raise ValueError("attention tile size must be positive")
 
     def allocate(self, owner, count):
-        if count > len(self.free):
-            raise MemoryError("KV block pool exhausted")
-        blocks = [self.free.pop() for _ in range(count)]
-        for block in blocks:
+        blocks = []
+        for _ in range(count):
+            if not self.free:
+                raise MemoryError("KV block pool exhausted")
+            block = self.free.pop()
             self.owners[block] = {owner}
+            blocks.append(block)
         return blocks
 
     def release(self, owner, blocks):
