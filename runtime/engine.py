@@ -81,7 +81,7 @@ class Engine:
         request.finished_at = time.perf_counter()
         if request.cache is not None:
             request.cache.close()
-            self.credits -= request.credit
+        self.credits -= request.credit
         if request in self.active:
             self.active.remove(request)
 
