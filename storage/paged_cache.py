@@ -114,7 +114,7 @@ class PagedCache:
     def truncate(self, length):
         if not 0 <= length <= min(layer.length for layer in self.layers):
             raise ValueError("invalid rollback length")
-        keep = math.ceil(length / self.pool.block_size)
+        keep = length // self.pool.block_size + 1
         self.pool.release(self, self.block_table[keep:])
         del self.block_table[keep:]
         for layer in self.layers:
