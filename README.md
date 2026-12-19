@@ -111,6 +111,11 @@ prompts that resolved in FP32; the [full report](docs/results-a100.md) records i
 
 ## Explore the implementation
 
+**Know transformers and new to serving?** Follow the [five-part CPU learning
+path](learning/README.md). Trace requests through the code, run a tiny random
+decoder and debug 15 isolated regressions. Each lesson includes a working
+implementation under 150 lines and questions with a separate answer key.
+
 ```text
 model/       Decoder, attention, MoE, checkpoint and tokenizer support
 storage/     Contiguous KV buffers, paged block pool and prefix cache
