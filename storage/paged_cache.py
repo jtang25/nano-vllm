@@ -81,7 +81,7 @@ class PagedCache:
             raise ValueError("cache is closed")
         needed = math.ceil(end / self.pool.block_size)
         start = min(layer.length for layer in self.layers)
-        cow = [i for i, b in enumerate(self.block_table) if len(self.pool.owners[b]) > 1
+        cow = [i for i, b in enumerate(self.block_table) if len(self.pool.owners[b]) == 2
                and i * self.pool.block_size < end and (i + 1) * self.pool.block_size > start]
         extra = max(0, needed - len(self.block_table))
         allocated = self.pool.allocate(self, len(cow) + extra)
