@@ -20,7 +20,7 @@ class PrefixStore:
 
     def get(self, tokens):
         # Keep at least one prompt token unprocessed to reconstruct next logits.
-        matches = [key for key in self.entries if len(key) < len(tokens) and tuple(tokens[:len(key)]) == key]
+        matches = [key for key in self.entries if len(key) <= len(tokens) and tuple(tokens[:len(key)]) == key]
         if not matches:
             return None
         key = max(matches, key=len)
