@@ -135,7 +135,7 @@ class Engine:
                 if request.cache.length == len(request.tokens):
                     if not request.generated:
                         self.prefixes.put(request.tokens[:-1], request.cache)
-                    token = draw(request.params.probabilities(output[0, -1]), request.rng)
+                    token = draw(request.params.probabilities(output[0, -1]), selected[0].rng)
                     request.tokens.append(token)
                     request.generated.append(token)
                     request.token_times.append(time.perf_counter())
