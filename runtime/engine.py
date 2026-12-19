@@ -55,7 +55,7 @@ class Engine:
             raise ValueError("max_new_tokens must be nonnegative")
         if len(tokens) + max_new_tokens > self.model.config.max_seq_len:
             raise ValueError("request exceeds model context")
-        credit = math.ceil((len(tokens) + max_new_tokens) / self.pool.block_size)
+        credit = math.ceil(len(tokens) / self.pool.block_size) + math.ceil(max_new_tokens / self.pool.block_size)
         if credit > self.pool.n_blocks:
             raise ValueError("request cannot fit in the block pool")
         if eos_token_id is not None and not 0 <= eos_token_id < self.model.vocab_size:
