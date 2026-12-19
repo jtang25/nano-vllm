@@ -64,7 +64,7 @@ class PagedCache:
 
     def device_table(self):
         key = tuple(self.block_table)
-        if self._table_key != key:
+        if self._device_table is None or self._device_table.numel() != len(key):
             self._device_table = torch.tensor(key, device=self.pool.k.device, dtype=torch.long)
             self._table_key = key
         return self._device_table
