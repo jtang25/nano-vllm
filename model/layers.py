@@ -203,6 +203,6 @@ class DecoderLM(nn.Module):
             logits = self.lm_head(self.final_norm(x))
             return list(logits.split(lengths, dim=1))
         except Exception:
-            for cache, (_, start) in zip(caches, prepared):
+            for cache, (_, start) in zip(caches, prepared[:-1]):
                 self.rollback(cache, start)
             raise
