@@ -107,7 +107,7 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
             for index in active:
                 proposal = proposals[index]
                 verified = verification.get(index)
-                if pending[index] is not None:
+                if pending[index]:
                     next_logits[index], verified = verified[0], verified[1:]
                 result.proposed += len(proposal.tokens)
                 accepted = 0
