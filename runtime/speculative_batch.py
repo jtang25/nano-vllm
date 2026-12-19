@@ -31,9 +31,7 @@ def _accept_or_correct(logits, token, proposal_distribution, params, rng):
     target_distribution = params.probabilities(logits)
     if proposal_distribution is None:
         probability = target_distribution[token]
-        residual = target_distribution.clone()
-        residual[token] = 0
-        residual /= residual.sum()
+        residual = target_distribution
     else:
         probability = torch.minimum(torch.ones_like(target_distribution[token]),
                                     target_distribution[token] / proposal_distribution[token])
