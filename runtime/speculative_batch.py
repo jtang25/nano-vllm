@@ -121,7 +121,7 @@ def speculative_batch_with_proposer(target, proposer, prompts, max_new_tokens=32
                         replacement = correction
                         break
                     accepted += 1
-                    if emit(index, token):
+                    if emit(index, token) and len(result.generated[index]) == max_new_tokens:
                         stopped = True
                         break
                 result.accepted += accepted
