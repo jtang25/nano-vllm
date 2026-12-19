@@ -34,8 +34,11 @@ python -m unittest discover -s tests -p test_serving.py -v
 
 The first suite checks the five small implementations. The second checks the real
 engine, model and storage paths. **Both should pass here.** After installing
-PyTorch you can disconnect. There are no checkpoints, datasets, tokenizers or
-GPU requirements. [tiny.py](tiny.py) builds a seeded two-layer, width-16
+PyTorch you can disconnect. Some PyTorch wheels print a warning about
+missing NumPy. The lessons only use tensors and work without NumPy.
+
+There are no checkpoints, datasets, tokenizers or GPU requirements.
+[tiny.py](tiny.py) builds a seeded two-layer, width-16
 decoder with 19 token IDs. Its uncached `greedy` function recomputes the entire
 history at each step. Use that slow, independent answer to check an optimization.
 Random weights make the words meaningless. The important results are token
@@ -83,10 +86,19 @@ python -m unittest discover -s tests -p test_serving.py -k "test_$case_id" -v
    failure. Print that state immediately before and after the transition.
 3. Fix the implementation, rerun the focused command and then run both suites
    above. Explain why a simpler input would have hidden the bug.
-4. Save your fix on your solution branch before switching back with
-   `git switch learning/serving`. To see the reference fix after solving, run
-   `git diff "origin/exercise/$case_id" learning/serving -- model runtime storage`.
-   To revisit a saved solution use `git switch "solve/$case_id"` without `-c`.
+4. Commit your fix on your local solution branch before switching back.
+   In the clean practice checkout, review the diff and run
+
+   ```sh
+   git diff
+   git add -p -- model runtime storage
+   git commit -m "Solve $case_id"
+   git switch learning/serving
+   ```
+
+To see the reference fix after solving, run
+`git diff "origin/exercise/$case_id" learning/serving -- model runtime storage`.
+To revisit a saved solution use `git switch "solve/$case_id"` without `-c`.
 
 The 15 exercise branches are intentionally broken. Keep them out of application
 merges. [Begin with the scheduler →](01-scheduler.md)
