@@ -122,7 +122,7 @@ class Engine:
             if not self.chunked_prefill and not request.generated:
                 remaining = len(request.tokens) - start
                 if selected and remaining > budget:
-                    continue
+                    break
                 size = remaining
             chunks.append(torch.tensor([request.tokens[start:start + size]], device=self.model.device))
             selected.append(request)
