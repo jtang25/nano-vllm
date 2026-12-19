@@ -82,7 +82,7 @@ class PagedCache:
         needed = math.ceil(end / self.pool.block_size)
         start = min(layer.length for layer in self.layers)
         cow = [i for i, b in enumerate(self.block_table) if len(self.pool.owners[b]) > 1
-               and i * self.pool.block_size < end and (i + 1) * self.pool.block_size > start]
+               and i * self.pool.block_size < end and (i + 1) * self.pool.block_size >= start]
         extra = max(0, needed - len(self.block_table))
         allocated = self.pool.allocate(self, len(cow) + extra)
         try:
