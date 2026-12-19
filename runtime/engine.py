@@ -113,7 +113,7 @@ class Engine:
         # Round-robin rotation prevents a long prefill from starving other work.
         candidates = list(self.active)
         if self.decode_first:
-            candidates.sort(key=lambda r: not bool(r.generated))
+            candidates.sort(key=lambda r: bool(r.generated))
         for request in candidates:
             if budget == 0:
                 break
